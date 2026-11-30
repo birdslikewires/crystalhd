@@ -835,8 +835,9 @@ BC_STATUS crystalhd_hw_post_tx(struct crystalhd_hw *hw, struct crystalhd_dio_req
 	tx_dma_packet->cb_event  = cb_event;
 	tx_dma_packet->dio_req   = ioreq;
 
-	/* The input check above ran unlocked. Once the list is marked busy below the card cannot power
-	 * down, but in between it could have, so check again under the power lock. */
+	/* The input check above ran unlocked. Once the list is marked busy below
+	 * the card cannot power down, but in between it could have, so check again
+	 * under the power lock. */
 	pm_taken = crystalhd_hw_pm_lock(hw, &pm_flags);
 	if (hw->adp->pdev->device == BC_PCI_DEVID_FLEA &&
 	    (hw->FleaPowerState == FLEA_PS_LP_COMPLETE || hw->FleaPowerState == FLEA_PS_FAULT)) {

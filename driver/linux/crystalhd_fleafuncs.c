@@ -769,7 +769,8 @@ enum FLEA_POWER_DOWN_RESULT crystalhd_flea_runtime_power_dn(struct crystalhd_hw 
 	hw->pfnWriteDevRegister(hw->adp, BCHP_DECODE_CPUREGS2_0_REG_WATCHDOG_TMR, ~0U);
 #endif
 
-	/* Stop the memory arbiter, then wait for the controller to go idle with its read FIFOs empty */
+	/* Stop the memory arbiter, then wait for the controller to go idle with its
+	 * read FIFOs empty */
 	if (!flea_pm_update(hw, FLEA_PR_ARBITER, ~0U, ~0U)) {
 		flea_pm_fault(hw, "power-down, stopping the arbiter");
 		return FLEA_PD_FAULT;
@@ -901,7 +902,8 @@ static void crystalhd_flea_update_tx_buff_info(struct crystalhd_hw *hw)
 	ReadSzInDWords = (sizeof(TxBuffInfo) - sizeof(TxBuffInfo.Reserved))/4;
 	if (hw->pfnDevDRAMRead(hw, hw->TxBuffInfoAddr, ReadSzInDWords,
 			       (uint32_t*)&TxBuffInfo) != BC_STS_SUCCESS) {
-		/* The card is asleep or faulted. Do not keep an old offer either: it may be stale. */
+		/* The card is asleep or faulted. Do not keep an old offer either: it may
+		 * be stale. */
 		hw->TxFwInputBuffInfo.DramBuffAdd = 0;
 		hw->TxFwInputBuffInfo.DramBuffSzInBytes = 0;
 		if (hw->FleaPowerState == FLEA_PS_LP_COMPLETE)
@@ -1078,7 +1080,8 @@ bool crystalhd_flea_set_power_state(struct crystalhd_hw *hw,
 					hw->FleaPowerState = FLEA_PS_LP_COMPLETE;
 					break;
 				case FLEA_PD_REFUSED:
-					/* Still awake, with FLL 0; a later completion or FLL change moves on */
+					/* Still awake, with FLL 0; a later completion or FLL
+					 * change moves on */
 					break;
 				case FLEA_PD_FAULT:
 					break;	/* FLEA_PS_FAULT */
@@ -2849,7 +2852,8 @@ static bool flea_interrupt_handle_locked(struct crystalhd_adp *adp, struct cryst
 	hw->stats.num_interrupts++;
 	rc = true;
 
-	/* After a power fault the DRAM and clocks are in an unknown state: acknowledge and stop there */
+	/* After a power fault the DRAM and clocks are in an unknown state:
+	 * acknowledge and stop there */
 	if(hw->FleaPowerState == FLEA_PS_FAULT)
 	{
 		hw->pfnWriteDevRegister(hw->adp, BCHP_INTR_INTR_CLR_REG, IntrStsValue.WholeReg);

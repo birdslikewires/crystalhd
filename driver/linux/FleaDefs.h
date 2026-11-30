@@ -6,7 +6,8 @@
 */
 #include "bcm_70015_regs.h"
 
-/* Field masks the runtime power code needs that bcm_70015_regs.h leaves out, from the 70015 A0 RDB headers. */
+/* Field masks the runtime power code needs that bcm_70015_regs.h leaves out,
+ * from the 70015 A0 RDB headers. */
 #ifndef BCHP_CLK_PM_CTRL_reserved_for_eco0_MASK
 #define BCHP_CLK_PM_CTRL_reserved_for_eco0_MASK 0xfc000000
 #endif
@@ -240,7 +241,8 @@ enum FLEA_POWER_STATES {
 	FLEA_PS_ACTIVE,
 	FLEA_PS_LP_PENDING,
 	FLEA_PS_LP_COMPLETE,
-	FLEA_PS_FAULT		/* a runtime power transition failed part-way; only a restart clears it */
+	/* A runtime power transition failed part-way; only a restart clears it */
+	FLEA_PS_FAULT
 };
 
 /* Registers the runtime power transitions change, in the order they are captured. */
