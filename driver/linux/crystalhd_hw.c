@@ -743,6 +743,21 @@ void crystalhd_hw_pm_unlock(struct crystalhd_hw *hw, bool taken, unsigned long f
 	local_irq_restore(flags);
 }
 
+/*
+ * A BCM70015 input check that says "there is room" counts that in EmptyCnt (or, for single-threaded
+ * apps, SingleThreadAppFIFOEmpty), which keeps the card awake until the send starts and
+ * crystalhd_flea_start_tx_dma_engine clears it. When the send gives up instead, clear it here, or
+ * the card can never power down again until the channel is reopened.
+ */
+static void crystalhd_hw_tx_not_started(struct crystalhd_hw *hw)
+{
+	if (hw->adp->pdev->device != BC_PCI_DEVID_FLEA)
+		return;
+	if (hw->EmptyCnt)
+		hw->EmptyCnt--;
+	hw->SingleThreadAppFIFOEmpty = false;
+}
+
 BC_STATUS crystalhd_hw_post_tx(struct crystalhd_hw *hw, struct crystalhd_dio_req *ioreq,
 			     hw_comp_callback call_back,
 			     wait_queue_head_t *cb_event, uint32_t *list_id,
@@ -775,6 +790,11 @@ BC_STATUS crystalhd_hw_post_tx(struct crystalhd_hw *hw, struct crystalhd_dio_req
 	 * This will avoid the Q fetch/add in normal condition.
 	 */
 
+	/* After a power fault the card cannot take input until it is restarted: say so, rather than
+	 * "busy", which the caller would retry for ever */
+	if (hw->adp->pdev->device == BC_PCI_DEVID_FLEA && hw->FleaPowerState == FLEA_PS_FAULT)
+		return BC_STS_IO_ERROR;
+
 	rc = hw->pfnCheckInputFIFO(hw, ioreq->uinfo.xfr_len,
 					   &dummy_index, false, &local_flags);
 
@@ -790,6 +810,7 @@ BC_STATUS crystalhd_hw_post_tx(struct crystalhd_hw *hw, struct crystalhd_dio_req
 	tx_dma_packet = (struct tx_dma_pkt *)crystalhd_dioq_fetch(hw->tx_freeq);
 	if (!tx_dma_packet) {
 		dev_err(dev, "No empty elements..\n");
+		crystalhd_hw_tx_not_started(hw);
 		return BC_STS_INSUFF_RES;
 	}
 
@@ -802,6 +823,7 @@ BC_STATUS crystalhd_hw_post_tx(struct crystalhd_hw *hw, struct crystalhd_dio_req
 		if (add_sts != BC_STS_SUCCESS)
 			dev_err(dev, "double fault..\n");
 
+		crystalhd_hw_tx_not_started(hw);
 		return sts;
 	}
 
@@ -818,6 +840,7 @@ BC_STATUS crystalhd_hw_post_tx(struct crystalhd_hw *hw, struct crystalhd_dio_req
 	pm_taken = crystalhd_hw_pm_lock(hw, &pm_flags);
 	if (hw->adp->pdev->device == BC_PCI_DEVID_FLEA &&
 	    (hw->FleaPowerState == FLEA_PS_LP_COMPLETE || hw->FleaPowerState == FLEA_PS_FAULT)) {
+		crystalhd_hw_tx_not_started(hw);
 		crystalhd_hw_pm_unlock(hw, pm_taken, pm_flags);
 		if (crystalhd_dioq_add(hw->tx_freeq, tx_dma_packet, false, 0) != BC_STS_SUCCESS)
 			dev_err(dev, "double fault..\n");
@@ -944,6 +967,12 @@ BC_STATUS crystalhd_hw_get_cap_buffer(struct crystalhd_hw *hw,
 		printk(KERN_ERR "%s: Invalid Arguments\n", __func__);
 		return BC_STS_INV_ARG;
 	}
+
+	/* After a power fault no more pictures will come: hand back any already decoded, then fail
+	 * instead of timing out every few seconds for ever */
+	if (hw->adp->pdev->device == BC_PCI_DEVID_FLEA && hw->FleaPowerState == FLEA_PS_FAULT &&
+	    !crystalhd_dioq_count(hw->rx_rdyq))
+		return BC_STS_IO_ERROR;
 
 	rpkt = crystalhd_dioq_fetch_wait(hw, timeout, &sig_pending);
 

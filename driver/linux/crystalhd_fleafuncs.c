@@ -895,11 +895,19 @@ static void crystalhd_flea_handle_PicQSts_intr(struct crystalhd_hw *hw)
 
 static void crystalhd_flea_update_tx_buff_info(struct crystalhd_hw *hw)
 {
-	TX_INPUT_BUFFER_INFO	TxBuffInfo;
+	TX_INPUT_BUFFER_INFO	TxBuffInfo = {0};
 	uint32_t ReadSzInDWords=0;
 
 	ReadSzInDWords = (sizeof(TxBuffInfo) - sizeof(TxBuffInfo.Reserved))/4;
-	hw->pfnDevDRAMRead(hw, hw->TxBuffInfoAddr, ReadSzInDWords, (uint32_t*)&TxBuffInfo);
+	if (hw->pfnDevDRAMRead(hw, hw->TxBuffInfoAddr, ReadSzInDWords,
+			       (uint32_t*)&TxBuffInfo) != BC_STS_SUCCESS) {
+		/* The card is asleep or faulted. Do not keep an old offer either: it may be stale. */
+		hw->TxFwInputBuffInfo.DramBuffAdd = 0;
+		hw->TxFwInputBuffInfo.DramBuffSzInBytes = 0;
+		if (hw->FleaPowerState == FLEA_PS_LP_COMPLETE)
+			hw->PwrDwnTxIntr = true;	/* read it again on wake-up */
+		return;
+	}
 
 	if(TxBuffInfo.DramBuffAdd % 4)
 	{
@@ -2726,6 +2734,7 @@ void crystalhd_flea_rx_isr(struct crystalhd_hw *hw, union FLEA_INTR_BITS_COMMON 
 	unsigned long flags;
 	uint32_t i, list_avail = 0;
 	BC_STATUS comp_sts = BC_STS_NO_DATA;
+	BC_STATUS done_sts[DMA_ENGINE_CNT];
 	uint32_t y_err_sts, uv_err_sts, y_dn_sz = 0, uv_dn_sz = 0;
 	bool ret = 0;
 
@@ -2777,14 +2786,18 @@ void crystalhd_flea_rx_isr(struct crystalhd_hw *hw, union FLEA_INTR_BITS_COMMON 
 					break;
 			}
 		}
-		/* handle completion...*/
-		if (comp_sts != BC_STS_NO_DATA) {
-			crystalhd_rx_pkt_done(hw, i, comp_sts);
-			comp_sts = BC_STS_NO_DATA;
-		}
+		/* Note the completion; it is handled once rx_lock is dropped */
+		done_sts[i] = comp_sts;
+		comp_sts = BC_STS_NO_DATA;
 	}
 
 	spin_unlock_irqrestore(&hw->rx_lock, flags);
+
+	/* crystalhd_rx_pkt_done re-posts a failed packet, and posting takes rx_lock, so it must not
+	 * run under it (it used to, and an RX DMA error deadlocked the ISR) */
+	for (i = 0; i < DMA_ENGINE_CNT; i++)
+		if (done_sts[i] != BC_STS_NO_DATA)
+			crystalhd_rx_pkt_done(hw, i, done_sts[i]);
 
 	if (list_avail)
 		crystalhd_hw_start_capture(hw);
@@ -2912,19 +2925,29 @@ static bool flea_interrupt_handle_locked(struct crystalhd_adp *adp, struct cryst
 	-- This should be done before trying to post the next RX buffer.
 	-- NOTE: ArmMbox1Int is BCHP_ARMCR4_BRIDGE_REG_MBOX_ARM2
 	*/
+	/* The RX handling above can pause and power the card down (or fault). Then, as at the top of
+	 * this handler, only note the mailbox interrupts for wake-up instead of reading DRAM now. */
 	if(IntrStsValue.ArmMbox1Int)
 	{
 		/*pHWExt->FleaBmpIntrCnt++; */
-		crystalhd_flea_update_temperature(hw);
-		crystalhd_flea_handle_PicQSts_intr(hw);
-		bPostRxBuff = true;
+		if (hw->FleaPowerState == FLEA_PS_LP_COMPLETE) {
+			hw->PwrDwnPiQIntr = true;
+		} else if (hw->FleaPowerState != FLEA_PS_FAULT) {
+			crystalhd_flea_update_temperature(hw);
+			crystalhd_flea_handle_PicQSts_intr(hw);
+			bPostRxBuff = true;
+		}
 		bIntFound = true;
 	}
 
 	if(IntrStsValue.ArmMbox2Int)
 	{
-		crystalhd_flea_update_temperature(hw);
-		crystalhd_flea_update_tx_buff_info(hw);
+		if (hw->FleaPowerState == FLEA_PS_LP_COMPLETE) {
+			hw->PwrDwnTxIntr = true;
+		} else if (hw->FleaPowerState != FLEA_PS_FAULT) {
+			crystalhd_flea_update_temperature(hw);
+			crystalhd_flea_update_tx_buff_info(hw);
+		}
 		bIntFound = true;
 	}
 
