@@ -336,6 +336,11 @@ typedef bool		(*HW_EVENT_NOTIFICATION)(struct crystalhd_hw*, enum BRCM_EVENT);
 struct crystalhd_hw {
 	struct tx_dma_pkt		tx_pkt_pool[DMA_ENGINE_CNT];
 	spinlock_t		lock;
+	/* Serialises BCM70015 power transitions against the ISR and against anything that starts
+	 * work the card must be awake for. Taken outside every other driver lock; see
+	 * crystalhd_hw_pm_lock(). */
+	spinlock_t		pm_lock;
+	int			pm_lock_cpu;
 
 	uint32_t		tx_ioq_tag_seed;
 	uint32_t		tx_list_post_index;
@@ -549,5 +554,8 @@ void crystalhd_hw_stats(struct crystalhd_hw *hw, struct crystalhd_hw_stats *stat
 						MISC1_UV_RX_ERROR_STATUS_RX_L1_UNDERRUN_ERROR_MASK |		\
 						MISC1_UV_RX_ERROR_STATUS_RX_L1_DESC_TX_ABORT_ERRORS_MASK |	\
 						MISC1_UV_RX_ERROR_STATUS_RX_L1_FIFO_FULL_ERRORS_MASK)
+
+bool crystalhd_hw_pm_lock(struct crystalhd_hw *hw, unsigned long *flags);
+void crystalhd_hw_pm_unlock(struct crystalhd_hw *hw, bool taken, unsigned long flags);
 
 #endif

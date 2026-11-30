@@ -102,6 +102,8 @@ BC_STATUS crystalhd_hw_open(struct crystalhd_hw *hw, struct crystalhd_adp *adp)
 	hw->adp = adp;
 	spin_lock_init(&hw->lock);
 	spin_lock_init(&hw->rx_lock);
+	spin_lock_init(&hw->pm_lock);
+	hw->pm_lock_cpu = -1;
 	sema_init(&hw->fetch_sem, 1);
 
 	/* Seed for error checking and debugging. Random numbers */
@@ -708,6 +710,39 @@ BC_STATUS crystalhd_rx_pkt_done(struct crystalhd_hw *hw,
 	return hw->pfnPostRxSideBuff(hw, rx_pkt);
 }
 
+/*
+ * crystalhd_hw_pm_lock - take the power-state lock, unless this CPU already holds it.
+ *
+ * The ISR holds it throughout, and from inside the ISR a finished picture can issue a pause that
+ * re-enters the power state machine, which takes it again. The lock is only ever held with local
+ * interrupts off, so if this CPU is recorded as the holder, the holder is an outer frame of the
+ * current call chain and taking it again would deadlock. Returns whether it was taken; pass that
+ * to crystalhd_hw_pm_unlock().
+ */
+bool crystalhd_hw_pm_lock(struct crystalhd_hw *hw, unsigned long *flags)
+{
+	unsigned long f;
+
+	local_irq_save(f);
+	if (READ_ONCE(hw->pm_lock_cpu) == smp_processor_id()) {
+		local_irq_restore(f);
+		return false;
+	}
+	spin_lock(&hw->pm_lock);
+	WRITE_ONCE(hw->pm_lock_cpu, smp_processor_id());
+	*flags = f;
+	return true;
+}
+
+void crystalhd_hw_pm_unlock(struct crystalhd_hw *hw, bool taken, unsigned long flags)
+{
+	if (!taken)
+		return;
+	WRITE_ONCE(hw->pm_lock_cpu, -1);
+	spin_unlock(&hw->pm_lock);
+	local_irq_restore(flags);
+}
+
 BC_STATUS crystalhd_hw_post_tx(struct crystalhd_hw *hw, struct crystalhd_dio_req *ioreq,
 			     hw_comp_callback call_back,
 			     wait_queue_head_t *cb_event, uint32_t *list_id,
@@ -719,10 +754,10 @@ BC_STATUS crystalhd_hw_post_tx(struct crystalhd_hw *hw, struct crystalhd_dio_req
 	addr_64 desc_addr;
 	BC_STATUS sts, add_sts;
 	uint32_t dummy_index = 0;
-	unsigned long flags;
+	unsigned long flags, pm_flags = 0;
 	uint8_t list_posted;
 	uint8_t local_flags = data_flags;
-	bool rc;
+	bool rc, pm_taken;
 	uint32_t destDRAMaddr = 0;
 
 	if (!hw || !ioreq || !call_back || !cb_event || !list_id) {
@@ -778,6 +813,18 @@ BC_STATUS crystalhd_hw_post_tx(struct crystalhd_hw *hw, struct crystalhd_dio_req
 	tx_dma_packet->cb_event  = cb_event;
 	tx_dma_packet->dio_req   = ioreq;
 
+	/* The input check above ran unlocked. Once the list is marked busy below the card cannot power
+	 * down, but in between it could have, so check again under the power lock. */
+	pm_taken = crystalhd_hw_pm_lock(hw, &pm_flags);
+	if (hw->adp->pdev->device == BC_PCI_DEVID_FLEA &&
+	    (hw->FleaPowerState == FLEA_PS_LP_COMPLETE || hw->FleaPowerState == FLEA_PS_FAULT)) {
+		crystalhd_hw_pm_unlock(hw, pm_taken, pm_flags);
+		if (crystalhd_dioq_add(hw->tx_freeq, tx_dma_packet, false, 0) != BC_STS_SUCCESS)
+			dev_err(dev, "double fault..\n");
+		hw->stats.cin_busy++;
+		return hw->FleaPowerState == FLEA_PS_FAULT ? BC_STS_IO_ERROR : BC_STS_BUSY;
+	}
+
 	spin_lock_irqsave(&hw->lock, flags);
 
 	list_posted = hw->tx_list_post_index;
@@ -811,6 +858,7 @@ BC_STATUS crystalhd_hw_post_tx(struct crystalhd_hw *hw, struct crystalhd_dio_req
 	hw->pfnStartTxDMA(hw, list_posted, desc_addr);
 
 	spin_unlock_irqrestore(&hw->lock, flags);
+	crystalhd_hw_pm_unlock(hw, pm_taken, pm_flags);
 
 	return BC_STS_SUCCESS;
 }

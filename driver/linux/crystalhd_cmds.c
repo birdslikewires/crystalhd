@@ -758,7 +758,8 @@ static BC_STATUS bc_cproc_get_stats(struct crystalhd_cmd *ctx,
 	uint32_t pic_width;
 	uint8_t flags = 0;
 	bool readTxOnly = false;
-	unsigned long irqflags;
+	unsigned long irqflags, pm_flags = 0;
+	bool pm_taken;
 
 	if (!ctx || !idata) {
 		dev_err(chddev(), "%s: Invalid Arg\n", __func__);
@@ -810,10 +811,14 @@ static BC_STATUS bc_cproc_get_stats(struct crystalhd_cmd *ctx,
 	if(stats->DrvcpbEmptySize & BC_BIT(30))
 		readTxOnly = true;
 
+	/* The input check can wake the card, which takes the power lock: take it first, outside
+	 * hw->lock, to keep the lock order */
+	pm_taken = crystalhd_hw_pm_lock(ctx->hw_ctx, &pm_flags);
 	spin_lock_irqsave(&ctx->hw_ctx->lock, irqflags);
 	ctx->hw_ctx->pfnCheckInputFIFO(ctx->hw_ctx, 0, &stats->DrvcpbEmptySize,
 				      false, &flags);
 	spin_unlock_irqrestore(&ctx->hw_ctx->lock, irqflags);
+	crystalhd_hw_pm_unlock(ctx->hw_ctx, pm_taken, pm_flags);
 
 	/* status peek ahead to retreive the next decoded frame timestamp */
 /*	if (!readTxOnly && stats->drvRLL && (stats->DrvNextMDataPLD & BC_BIT(31))) { */

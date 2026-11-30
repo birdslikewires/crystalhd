@@ -924,7 +924,8 @@ static void crystalhd_flea_update_tx_buff_info(struct crystalhd_hw *hw)
 /* was HWFleaNotifyFllChange */
 void crystalhd_flea_notify_fll_change(struct crystalhd_hw *hw, bool bCleanupContext)
 {
-	unsigned long flags = 0;
+	unsigned long flags = 0, pm_flags = 0;
+	bool pm_taken;
 	uint32_t freeListLen = 0;
 	/*
 	* When we are doing the cleanup we should update DRAM only if the
@@ -933,10 +934,14 @@ void crystalhd_flea_notify_fll_change(struct crystalhd_hw *hw, bool bCleanupCont
 	if(bCleanupContext && (!crystalhd_flea_detect_fw_alive(hw)))
 		return;
 
-	spin_lock_irqsave(&hw->lock, flags);
-	freeListLen = crystalhd_dioq_count(hw->rx_freeq);
-	hw->pfnDevDRAMWrite(hw, hw->FleaFLLUpdateAddr, 1, &freeListLen);
-	spin_unlock_irqrestore(&hw->lock, flags);
+	pm_taken = crystalhd_hw_pm_lock(hw, &pm_flags);
+	if (hw->FleaPowerState != FLEA_PS_LP_COMPLETE && hw->FleaPowerState != FLEA_PS_FAULT) {
+		spin_lock_irqsave(&hw->lock, flags);
+		freeListLen = crystalhd_dioq_count(hw->rx_freeq);
+		hw->pfnDevDRAMWrite(hw, hw->FleaFLLUpdateAddr, 1, &freeListLen);
+		spin_unlock_irqrestore(&hw->lock, flags);
+	}
+	crystalhd_hw_pm_unlock(hw, pm_taken, pm_flags);
 
 	return;
 }
@@ -1086,7 +1091,24 @@ bool crystalhd_flea_set_power_state(struct crystalhd_hw *hw,
 * Next Logical State To Be In.
 */
 static
+void flea_set_next_power_state_locked(struct crystalhd_hw *hw,
+						enum FLEA_STATE_CH_EVENT		PowerEvt);
+
+/* Every power transition goes through here, under the power lock, so the ISR and the ioctl
+ * threads cannot run two at once or see one half done. */
+static
 void crystalhd_flea_set_next_power_state(struct crystalhd_hw *hw,
+						enum FLEA_STATE_CH_EVENT		PowerEvt)
+{
+	unsigned long flags = 0;
+	bool taken = crystalhd_hw_pm_lock(hw, &flags);
+
+	flea_set_next_power_state_locked(hw, PowerEvt);
+	crystalhd_hw_pm_unlock(hw, taken, flags);
+}
+
+static
+void flea_set_next_power_state_locked(struct crystalhd_hw *hw,
 						enum FLEA_STATE_CH_EVENT		PowerEvt)
 {
 	enum FLEA_POWER_STATES NextPS;
@@ -1945,7 +1967,8 @@ BC_STATUS crystalhd_flea_do_fw_cmd(struct crystalhd_hw *hw, BC_FW_CMD *fw_cmd)
 	wait_queue_head_t fw_cmd_event;
 	int rc = 0;
 	BC_STATUS sts;
-	unsigned long flags;
+	unsigned long flags, pm_flags = 0;
+	bool pm_taken, fault;
 
 	crystalhd_create_event(&fw_cmd_event);
 
@@ -1969,14 +1992,15 @@ BC_STATUS crystalhd_flea_do_fw_cmd(struct crystalhd_hw *hw, BC_FW_CMD *fw_cmd)
 	hw->fwcmd_evt_sts = 0;
 	hw->pfw_cmd_event = &fw_cmd_event;
 	/* Held until the reply has been read, so the decoder cannot power down in between.
-	 * (The ISR used to drop it on the completion interrupt, before the reply was read.) */
+	 * (The ISR used to drop it on the completion interrupt, before the reply was read.)
+	 * Changed under the power lock, which the power-down check also holds. */
+	pm_taken = crystalhd_hw_pm_lock(hw, &pm_flags);
 	hw->FwCmdCnt++;
-
 	if(hw->FleaPowerState != FLEA_PS_ACTIVE)
-	{
-		crystalhd_flea_set_next_power_state(hw,	FLEA_EVT_FW_CMD_POST);
-	}
-	if (hw->FleaPowerState == FLEA_PS_FAULT) {
+		flea_set_next_power_state_locked(hw, FLEA_EVT_FW_CMD_POST);
+	fault = hw->FleaPowerState == FLEA_PS_FAULT;
+	crystalhd_hw_pm_unlock(hw, pm_taken, pm_flags);
+	if (fault) {
 		sts = BC_STS_IO_ERROR;
 		goto done;
 	}
@@ -2045,9 +2069,11 @@ BC_STATUS crystalhd_flea_do_fw_cmd(struct crystalhd_hw *hw, BC_FW_CMD *fw_cmd)
 
 done:
 	/* The reply is read (or abandoned): the decoder may power down again */
+	pm_taken = crystalhd_hw_pm_lock(hw, &pm_flags);
 	hw->FwCmdCnt--;
 	if (hw->FleaPowerState == FLEA_PS_LP_PENDING)
-		crystalhd_flea_set_next_power_state(hw, FLEA_EVT_CMD_COMP);
+		flea_set_next_power_state_locked(hw, FLEA_EVT_CMD_COMP);
+	crystalhd_hw_pm_unlock(hw, pm_taken, pm_flags);
 
 	return sts;
 
@@ -2288,13 +2314,23 @@ static BC_STATUS crystalhd_flea_hw_fire_rxdma(struct crystalhd_hw *hw,
 
 BC_STATUS crystalhd_flea_hw_post_cap_buff(struct crystalhd_hw *hw, struct crystalhd_rx_dma_pkt *rx_pkt)
 {
-	BC_STATUS sts = crystalhd_flea_hw_fire_rxdma(hw, rx_pkt);
+	unsigned long flags = 0;
+	bool taken = crystalhd_hw_pm_lock(hw, &flags);
+	BC_STATUS sts;
+
+	/* Posting marks an RX list busy, which keeps the card awake, but only if it is not already
+	 * asleep: a sleeping card cannot take the DMA. It is re-posted on wake-up. */
+	if (hw->FleaPowerState == FLEA_PS_LP_COMPLETE || hw->FleaPowerState == FLEA_PS_FAULT)
+		sts = BC_STS_BUSY;
+	else
+		sts = crystalhd_flea_hw_fire_rxdma(hw, rx_pkt);
 
 	if (sts != BC_STS_SUCCESS)
 		crystalhd_dioq_add(hw->rx_freeq, (void *)rx_pkt, false, rx_pkt->pkt_tag);
 
 	hw->pfnNotifyFLLChange(hw, false);
 
+	crystalhd_hw_pm_unlock(hw, taken, flags);
 	return sts;
 }
 
@@ -2754,7 +2790,22 @@ void crystalhd_flea_rx_isr(struct crystalhd_hw *hw, union FLEA_INTR_BITS_COMMON 
 		crystalhd_hw_start_capture(hw);
 }
 
+static bool flea_interrupt_handle_locked(struct crystalhd_adp *adp, struct crystalhd_hw *hw);
+
+/* The handler reads DRAM, starts DMA and can itself change the power state, so it runs under the
+ * power lock: a transition started from an ioctl thread cannot gate the clocks under it. */
 bool crystalhd_flea_hw_interrupt_handle(struct crystalhd_adp *adp, struct crystalhd_hw *hw)
+{
+	unsigned long flags = 0;
+	bool taken, rc;
+
+	taken = crystalhd_hw_pm_lock(hw, &flags);
+	rc = flea_interrupt_handle_locked(adp, hw);
+	crystalhd_hw_pm_unlock(hw, taken, flags);
+	return rc;
+}
+
+static bool flea_interrupt_handle_locked(struct crystalhd_adp *adp, struct crystalhd_hw *hw)
 {
 	union FLEA_INTR_BITS_COMMON	IntrStsValue;
 	bool				bIntFound		= false;
