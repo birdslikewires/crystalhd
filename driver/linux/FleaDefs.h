@@ -6,6 +6,80 @@
 */
 #include "bcm_70015_regs.h"
 
+/* Field masks the runtime power code needs that bcm_70015_regs.h leaves out, from the 70015 A0 RDB headers. */
+#ifndef BCHP_CLK_PM_CTRL_reserved_for_eco0_MASK
+#define BCHP_CLK_PM_CTRL_reserved_for_eco0_MASK 0xfc000000
+#endif
+#ifndef BCHP_CLK_PM_CTRL_reserved1_MASK
+#define BCHP_CLK_PM_CTRL_reserved1_MASK 0x00f00000
+#endif
+#ifndef BCHP_CLK_PM_CTRL_reserved2_MASK
+#define BCHP_CLK_PM_CTRL_reserved2_MASK 0x0001e000
+#endif
+#ifndef BCHP_CLK_PM_CTRL_reserved3_MASK
+#define BCHP_CLK_PM_CTRL_reserved3_MASK 0x000001e0
+#endif
+#ifndef BCHP_DDR23_CTL_REGS_0_CTL_STATUS_rd_fifo1_empty_MASK
+#define BCHP_DDR23_CTL_REGS_0_CTL_STATUS_rd_fifo1_empty_MASK 0x00000010
+#endif
+#ifndef BCHP_DDR23_CTL_REGS_0_CTL_STATUS_rd_fifo2_empty_MASK
+#define BCHP_DDR23_CTL_REGS_0_CTL_STATUS_rd_fifo2_empty_MASK 0x00000020
+#endif
+#ifndef BCHP_DDR23_CTL_REGS_0_CTL_STATUS_rd_fifo3_empty_MASK
+#define BCHP_DDR23_CTL_REGS_0_CTL_STATUS_rd_fifo3_empty_MASK 0x00000040
+#endif
+#ifndef BCHP_DDR23_PHY_BYTE_LANE_0_CLOCK_REG_CONTROL_reserved0_MASK
+#define BCHP_DDR23_PHY_BYTE_LANE_0_CLOCK_REG_CONTROL_reserved0_MASK 0xfffffffc
+#endif
+#ifndef BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_reserved0_MASK
+#define BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_reserved0_MASK 0x7ff00000
+#endif
+#ifndef BCHP_DDR23_PHY_BYTE_LANE_1_CLOCK_REG_CONTROL_reserved0_MASK
+#define BCHP_DDR23_PHY_BYTE_LANE_1_CLOCK_REG_CONTROL_reserved0_MASK 0xfffffffc
+#endif
+#ifndef BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_reserved0_MASK
+#define BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_reserved0_MASK 0x7ff00000
+#endif
+#ifndef BCHP_DDR23_PHY_CONTROL_REGS_CLK_PM_CTRL_reserved0_MASK
+#define BCHP_DDR23_PHY_CONTROL_REGS_CLK_PM_CTRL_reserved0_MASK 0xfffffffe
+#endif
+#ifndef BCHP_DDR23_PHY_CONTROL_REGS_CLOCK_REG_CONTROL_reserved0_MASK
+#define BCHP_DDR23_PHY_CONTROL_REGS_CLOCK_REG_CONTROL_reserved0_MASK 0xfffffffc
+#endif
+#ifndef BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_reserved0_MASK
+#define BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_reserved0_MASK 0x7ffffe00
+#endif
+#ifndef BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_reserved1_MASK
+#define BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_reserved1_MASK 0x00000080
+#endif
+#ifndef BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_reserved2_MASK
+#define BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_reserved2_MASK 0x00000008
+#endif
+#ifndef BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_reserved0_MASK
+#define BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_reserved0_MASK 0x7fc00000
+#endif
+#ifndef BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_reserved1_MASK
+#define BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_reserved1_MASK 0x00000f00
+#endif
+#ifndef BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_reserved2_MASK
+#define BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_reserved2_MASK 0x00000002
+#endif
+#ifndef BCHP_DDR23_PHY_CONTROL_REGS_PLL_STATUS_LOCK_MASK
+#define BCHP_DDR23_PHY_CONTROL_REGS_PLL_STATUS_LOCK_MASK 0x00000001
+#endif
+#ifndef BCHP_DDR23_PHY_CONTROL_REGS_PLL_STATUS_reserved0_MASK
+#define BCHP_DDR23_PHY_CONTROL_REGS_PLL_STATUS_reserved0_MASK 0xfffffffe
+#endif
+#ifndef BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL_arb_disable_MASK
+#define BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL_arb_disable_MASK 0x00000001
+#endif
+#ifndef BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL_reserved0_MASK
+#define BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL_reserved0_MASK 0xfffffffe
+#endif
+#ifndef BCHP_PRI_ARB_CONTROL_REGS_REFRESH_CTL_0_reserved0_MASK
+#define BCHP_PRI_ARB_CONTROL_REGS_REFRESH_CTL_0_reserved0_MASK 0xffffe000
+#endif
+
 /* Assume we have 64MB DRam */
 #define FLEA_TOTAL_DRAM_SIZE		64*1024*1024
 #define FLEA_GISB_DIRECT_BASE		0x50
@@ -165,7 +239,38 @@ enum FLEA_POWER_STATES {
 	FLEA_PS_STOPPED,
 	FLEA_PS_ACTIVE,
 	FLEA_PS_LP_PENDING,
-	FLEA_PS_LP_COMPLETE
+	FLEA_PS_LP_COMPLETE,
+	FLEA_PS_FAULT		/* a runtime power transition failed part-way; only a restart clears it */
+};
+
+/* Registers the runtime power transitions change, in the order they are captured. */
+enum FLEA_POWER_REG {
+	FLEA_PR_CLOCK,
+	FLEA_PR_PHY_CLOCK,
+	FLEA_PR_PLL,
+	FLEA_PR_PHY_REGULATOR,
+	FLEA_PR_LANE0_REGULATOR,
+	FLEA_PR_LANE1_REGULATOR,
+	FLEA_PR_PHY_PAD,
+	FLEA_PR_LANE0_PAD,
+	FLEA_PR_LANE1_PAD,
+	FLEA_PR_PARAMS,
+	FLEA_PR_REFRESH,
+	FLEA_PR_ARBITER,
+	FLEA_PR_COUNT
+};
+
+enum FLEA_POWER_DOWN_RESULT {
+	FLEA_PD_REFUSED,	/* nothing gated, the decoder is as it was */
+	FLEA_PD_ENTERED,
+	FLEA_PD_FAULT		/* stopped part-way and could not undo it */
+};
+
+/* The power-controlled bits of each register as they were before power-down. */
+struct crystalhd_flea_power_snapshot {
+	uint32_t value[FLEA_PR_COUNT];
+	uint32_t cke;
+	bool valid;
 };
 
 enum FLEA_STATE_CH_EVENT {

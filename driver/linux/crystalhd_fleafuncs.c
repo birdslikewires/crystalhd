@@ -377,6 +377,8 @@ BC_STATUS crystalhd_flea_mem_rd(struct crystalhd_hw *hw, uint32_t start_off,
 		/*printk(KERN_ERR "%s: Flea power down, cann't read memory.\n", __func__); */
 		return BC_STS_BUSY;
 	}
+	if (hw->FleaPowerState == FLEA_PS_FAULT)
+		return BC_STS_IO_ERROR;
 
 	if((start_off + dw_cnt * 4) > FLEA_TOTAL_DRAM_SIZE) {
 		printk(KERN_ERR "Access beyond DRAM limit at Addr 0x%x and size 0x%x words\n", start_off, dw_cnt);
@@ -414,6 +416,8 @@ BC_STATUS crystalhd_flea_mem_wr(struct crystalhd_hw *hw, uint32_t start_off,
 		/*printk(KERN_ERR "%s: Flea power down, cann't write memory.\n", __func__); */
 		return BC_STS_BUSY;
 	}
+	if (hw->FleaPowerState == FLEA_PS_FAULT)
+		return BC_STS_IO_ERROR;
 
 	if((start_off + dw_cnt * 4) > FLEA_TOTAL_DRAM_SIZE) {
 		printk("Access beyond DRAM limit at Addr 0x%x and size 0x%x words\n", start_off, dw_cnt);
@@ -428,10 +432,212 @@ BC_STATUS crystalhd_flea_mem_wr(struct crystalhd_hw *hw, uint32_t start_off,
 }
 
 
-static
-void crystalhd_flea_runtime_power_up(struct crystalhd_hw *hw)
+/*
+ * Runtime power transitions, after ahnhy1324/crystalhd PRs #384, #386 and #389.
+ *
+ * Every write changes only the bits this code owns, is read back and checked. Power-down records
+ * those bits first, refuses (and undoes what it did) unless the memory controller is idle and the
+ * DRAM really enters self-refresh, and only then gates clocks. Wake-up waits for PLL lock and for
+ * CKE to come back before the arbiter is released. A failure that cannot be undone leaves the
+ * DRAM, which holds the firmware, in an unknown state, so the device goes to FLEA_PS_FAULT until
+ * the next start, which resets the core and reloads the firmware.
+ *
+ * Unlike ahnhy1324's version this also gates the BLINK clocks, as Broadcom's code did and as our
+ * thermal testing on the OpenFrame 2 was done.
+ */
+#define FLEA_PM_CORE_CLOCKS (BCHP_CLK_PM_CTRL_DIS_ARM_CLK_MASK | \
+	BCHP_CLK_PM_CTRL_DIS_AVD_CLK_MASK | \
+	BCHP_CLK_PM_CTRL_DIS_AVD_108_CLK_MASK | \
+	BCHP_CLK_PM_CTRL_DIS_AVD_216_CLK_MASK | \
+	BCHP_CLK_PM_CTRL_DIS_BLINK_108_CLK_MASK | \
+	BCHP_CLK_PM_CTRL_DIS_BLINK_216_CLK_MASK)
+#define FLEA_PM_DDR_CLOCKS (BCHP_CLK_PM_CTRL_DIS_DDR_108_CLK_MASK | \
+	BCHP_CLK_PM_CTRL_DIS_DDR_216_CLK_MASK)
+#define FLEA_PM_MEMC_IDLE (BCHP_DDR23_CTL_REGS_0_CTL_STATUS_idle_MASK | \
+	BCHP_DDR23_CTL_REGS_0_CTL_STATUS_rd_fifo1_empty_MASK | \
+	BCHP_DDR23_CTL_REGS_0_CTL_STATUS_rd_fifo2_empty_MASK | \
+	BCHP_DDR23_CTL_REGS_0_CTL_STATUS_rd_fifo3_empty_MASK)
+#define FLEA_PM_MEMC_KNOWN (FLEA_PM_MEMC_IDLE | \
+	BCHP_DDR23_CTL_REGS_0_CTL_STATUS_clke_MASK)
+
+struct flea_power_register {
+	uint32_t address;
+	uint32_t owned;		/* the bits power-down sets and wake-up restores */
+	uint32_t reserved;	/* must read as zero, or the read is not trusted */
+};
+
+static const struct flea_power_register flea_power_registers[FLEA_PR_COUNT] = {
+	[FLEA_PR_CLOCK] = { BCHP_CLK_PM_CTRL,
+		FLEA_PM_CORE_CLOCKS | FLEA_PM_DDR_CLOCKS,
+		BCHP_CLK_PM_CTRL_reserved_for_eco0_MASK |
+		BCHP_CLK_PM_CTRL_reserved1_MASK |
+		BCHP_CLK_PM_CTRL_reserved2_MASK |
+		BCHP_CLK_PM_CTRL_reserved3_MASK },
+	[FLEA_PR_PHY_CLOCK] = { BCHP_DDR23_PHY_CONTROL_REGS_CLK_PM_CTRL,
+		BCHP_DDR23_PHY_CONTROL_REGS_CLK_PM_CTRL_DIS_DDR_CLK_MASK,
+		BCHP_DDR23_PHY_CONTROL_REGS_CLK_PM_CTRL_reserved0_MASK },
+	[FLEA_PR_PLL] = { BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG,
+		BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_PWRDN_MASK,
+		BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_reserved0_MASK |
+		BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_reserved1_MASK |
+		BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_reserved2_MASK },
+	[FLEA_PR_PHY_REGULATOR] = { BCHP_DDR23_PHY_CONTROL_REGS_CLOCK_REG_CONTROL,
+		BCHP_DDR23_PHY_CONTROL_REGS_CLOCK_REG_CONTROL_pwrdn_MASK,
+		BCHP_DDR23_PHY_CONTROL_REGS_CLOCK_REG_CONTROL_reserved0_MASK },
+	[FLEA_PR_LANE0_REGULATOR] = { BCHP_DDR23_PHY_BYTE_LANE_0_CLOCK_REG_CONTROL,
+		BCHP_DDR23_PHY_BYTE_LANE_0_CLOCK_REG_CONTROL_pwrdn_MASK,
+		BCHP_DDR23_PHY_BYTE_LANE_0_CLOCK_REG_CONTROL_reserved0_MASK },
+	[FLEA_PR_LANE1_REGULATOR] = { BCHP_DDR23_PHY_BYTE_LANE_1_CLOCK_REG_CONTROL,
+		BCHP_DDR23_PHY_BYTE_LANE_1_CLOCK_REG_CONTROL_pwrdn_MASK,
+		BCHP_DDR23_PHY_BYTE_LANE_1_CLOCK_REG_CONTROL_reserved0_MASK },
+	[FLEA_PR_PHY_PAD] = { BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL,
+		BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_idle_MASK |
+		BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_ctl_iddq_MASK |
+		BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_rxenb_MASK |
+		BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_cke_reb_MASK,
+		BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_reserved0_MASK |
+		BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_reserved1_MASK |
+		BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_reserved2_MASK },
+	[FLEA_PR_LANE0_PAD] = { BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL,
+		BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_idle_MASK |
+		BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_dm_iddq_MASK |
+		BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_dq_iddq_MASK |
+		BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_read_enb_iddq_MASK |
+		BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_dqs_iddq_MASK |
+		BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_clk_iddq_MASK,
+		BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_reserved0_MASK },
+	[FLEA_PR_LANE1_PAD] = { BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL,
+		BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_idle_MASK |
+		BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_dm_iddq_MASK |
+		BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_dq_iddq_MASK |
+		BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_read_enb_iddq_MASK |
+		BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_dqs_iddq_MASK |
+		BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_clk_iddq_MASK,
+		BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_reserved0_MASK },
+	[FLEA_PR_PARAMS] = { BCHP_DDR23_CTL_REGS_0_PARAMS2,
+		BCHP_DDR23_CTL_REGS_0_PARAMS2_clke_MASK,
+		BCHP_DDR23_CTL_REGS_0_PARAMS2_reserved0_MASK },
+	[FLEA_PR_REFRESH] = { BCHP_PRI_ARB_CONTROL_REGS_REFRESH_CTL_0,
+		BCHP_PRI_ARB_CONTROL_REGS_REFRESH_CTL_0_enable_MASK,
+		BCHP_PRI_ARB_CONTROL_REGS_REFRESH_CTL_0_reserved0_MASK },
+	[FLEA_PR_ARBITER] = { BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL,
+		BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL_arb_disable_MASK,
+		BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL_reserved0_MASK },
+};
+
+static bool flea_pm_read(struct crystalhd_hw *hw, enum FLEA_POWER_REG index, uint32_t *value)
 {
-	uint32_t regVal;
+	const struct flea_power_register *reg = &flea_power_registers[index];
+
+	*value = hw->pfnReadDevRegister(hw->adp, reg->address);
+	return *value != ~0U && !(*value & reg->reserved);
+}
+
+/* Set the owned bits in mask to value, leave every other bit as it is, and check it took. */
+static bool flea_pm_update(struct crystalhd_hw *hw, enum FLEA_POWER_REG index,
+			   uint32_t mask, uint32_t value)
+{
+	const struct flea_power_register *reg = &flea_power_registers[index];
+	uint32_t live;
+
+	if (!flea_pm_read(hw, index, &live))
+		return false;
+	mask &= reg->owned;
+	hw->pfnWriteDevRegister(hw->adp, reg->address, (live & ~mask) | (value & mask));
+	return flea_pm_read(hw, index, &live) && (live & mask) == (value & mask);
+}
+
+static bool flea_pm_restore(struct crystalhd_hw *hw, enum FLEA_POWER_REG index, uint32_t mask)
+{
+	return flea_pm_update(hw, index, mask, hw->FleaPowerSaved.value[index]);
+}
+
+/* Record the owned bits, and refuse if any of them already show something gated or powered down. */
+static bool flea_pm_capture(struct crystalhd_hw *hw)
+{
+	unsigned int i;
+	uint32_t value, owned;
+
+	hw->FleaPowerSaved.valid = false;
+	for (i = 0; i < FLEA_PR_COUNT; i++) {
+		if (!flea_pm_read(hw, i, &value))
+			return false;
+		owned = value & flea_power_registers[i].owned;
+		if ((i <= FLEA_PR_LANE1_REGULATOR && owned) ||
+		    ((i == FLEA_PR_PARAMS || i == FLEA_PR_ARBITER) && owned) ||
+		    (i == FLEA_PR_REFRESH && !owned) ||
+		    (i == FLEA_PR_PHY_PAD &&
+		     (owned & BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_idle_MASK)) ||
+		    (i == FLEA_PR_LANE0_PAD &&
+		     (owned & BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_idle_MASK)) ||
+		    (i == FLEA_PR_LANE1_PAD &&
+		     (owned & BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_idle_MASK)))
+			return false;
+		hw->FleaPowerSaved.value[i] = owned;
+	}
+	hw->FleaPowerSaved.valid = true;
+	return true;
+}
+
+/* Polling budgets as in Broadcom's code, not hardware settling guarantees. */
+static bool flea_pm_wait_cke(struct crystalhd_hw *hw, uint32_t expected)
+{
+	unsigned int i;
+	uint32_t value;
+
+	for (i = 0; i < 100; i++) {
+		value = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_CTL_REGS_0_CTL_STATUS);
+		if (value & ~FLEA_PM_MEMC_KNOWN)
+			return false;
+		if ((value & BCHP_DDR23_CTL_REGS_0_CTL_STATUS_clke_MASK) == expected)
+			return true;
+	}
+	return false;
+}
+
+static bool flea_pm_wait_pll(struct crystalhd_hw *hw)
+{
+	unsigned int i;
+	uint32_t value;
+
+	for (i = 0; i < 100; i++) {
+		value = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_PLL_STATUS);
+		if (value & BCHP_DDR23_PHY_CONTROL_REGS_PLL_STATUS_reserved0_MASK)
+			return false;
+		if (value & BCHP_DDR23_PHY_CONTROL_REGS_PLL_STATUS_LOCK_MASK)
+			return true;
+	}
+	return false;
+}
+
+static void flea_pm_fault(struct crystalhd_hw *hw, const char *stage)
+{
+	if (hw->FleaPowerState != FLEA_PS_FAULT)
+		dev_err(&hw->adp->pdev->dev,
+			"runtime power fault at %s; decoding stops until the device is restarted\n", stage);
+	hw->FleaPowerState = FLEA_PS_FAULT;
+	hw->FleaPowerSaved.valid = false;
+}
+
+static void flea_pm_refused(struct crystalhd_hw *hw, const char *why)
+{
+	hw->FleaPowerRefusals++;
+	dev_warn_ratelimited(&hw->adp->pdev->dev, "runtime power-down refused: %s (%u so far)\n",
+			     why, hw->FleaPowerRefusals);
+}
+
+static void flea_pm_restore_watchdogs(struct crystalhd_hw *hw)
+{
+#ifdef _POWER_HANDLE_AVD_WATCHDOG_
+	hw->pfnWriteDevRegister(hw->adp, BCHP_DECODE_CPUREGS_0_REG_WATCHDOG_TMR, hw->OLWatchDogTimer);
+	hw->pfnWriteDevRegister(hw->adp, BCHP_DECODE_CPUREGS2_0_REG_WATCHDOG_TMR, hw->ILWatchDogTimer);
+#endif
+}
+
+/* Restores clocks and power to the DRAM and then the core. False means FLEA_PS_FAULT. */
+static
+bool crystalhd_flea_runtime_power_up(struct crystalhd_hw *hw)
+{
 	uint64_t currTick;
 	uint32_t totalTick_Hi;
 	uint32_t TickSpentInPD_Hi;
@@ -439,94 +645,57 @@ void crystalhd_flea_runtime_power_up(struct crystalhd_hw *hw)
 	long totalTick_Hi_f;
 	long TickSpentInPD_Hi_f;
 
-	/*printk("RT PU \n"); */
+	if (!hw->FleaPowerSaved.valid) {
+		flea_pm_fault(hw, "wake without a saved state");
+		return false;
+	}
 
-	/* NAREN This function restores clocks and power to the DRAM and to the core to bring the decoder back up to full operation */
-	/* Start the DRAM controller clocks first */
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_CLK_PM_CTRL);
-	regVal &= ~(BCHP_CLK_PM_CTRL_DIS_DDR_108_CLK_MASK |	BCHP_CLK_PM_CTRL_DIS_DDR_216_CLK_MASK);
-	hw->pfnWriteDevRegister(hw->adp, BCHP_CLK_PM_CTRL, regVal);
-
-	/* Delay to allow the DRAM clock to stabilize */
+	/* DRAM controller clocks first, then let them settle */
+	if (!flea_pm_restore(hw, FLEA_PR_CLOCK, FLEA_PM_DDR_CLOCKS)) {
+		flea_pm_fault(hw, "wake, DDR clocks");
+		return false;
+	}
 	udelay(25);
 
-	/* Power Up PHY and start clocks on DRAM device */
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_CLOCK_REG_CONTROL);
-	regVal &= ~(BCHP_DDR23_PHY_CONTROL_REGS_CLOCK_REG_CONTROL_pwrdn_MASK);
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_CLOCK_REG_CONTROL, regVal);
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG);
-	regVal &= ~(BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_PWRDN_MASK);
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG, regVal);
-
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_CLK_PM_CTRL,
-		~(BCHP_DDR23_PHY_CONTROL_REGS_CLK_PM_CTRL_DIS_DDR_CLK_MASK));
-
-	/* Delay to allow the PLL to lock */
+	/* Power up the PHY and start the DRAM clock, then wait for the PLL to lock */
+	if (!flea_pm_restore(hw, FLEA_PR_PHY_REGULATOR, ~0U) ||
+	    !flea_pm_restore(hw, FLEA_PR_PLL, ~0U) ||
+	    !flea_pm_restore(hw, FLEA_PR_PHY_CLOCK, ~0U)) {
+		flea_pm_fault(hw, "wake, PHY power");
+		return false;
+	}
 	udelay(25);
+	if (!flea_pm_wait_pll(hw)) {
+		flea_pm_fault(hw, "wake, PLL lock");
+		return false;
+	}
 
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL);
-	regVal &= ~(BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_idle_MASK );
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL, regVal);
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_0_CLOCK_REG_CONTROL);
-	regVal &= ~(BCHP_DDR23_PHY_BYTE_LANE_0_CLOCK_REG_CONTROL_pwrdn_MASK);
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_0_CLOCK_REG_CONTROL, regVal);
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_1_CLOCK_REG_CONTROL);
-	regVal &= ~(BCHP_DDR23_PHY_BYTE_LANE_1_CLOCK_REG_CONTROL_pwrdn_MASK);
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_1_CLOCK_REG_CONTROL, regVal);
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL);
-	regVal &= ~(BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_idle_MASK );
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL, regVal);
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL);
-	regVal &= ~(BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_idle_MASK );
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL, regVal);
-
-	/* Start Refresh Cycles from controller */
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_PRI_ARB_CONTROL_REGS_REFRESH_CTL_0);
-	regVal |= BCHP_PRI_ARB_CONTROL_REGS_REFRESH_CTL_0_enable_MASK;
-	hw->pfnWriteDevRegister(hw->adp, BCHP_PRI_ARB_CONTROL_REGS_REFRESH_CTL_0, regVal);
-
-	/* turn off self-refresh */
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_CTL_REGS_0_PARAMS2);
-	regVal &= ~(BCHP_DDR23_CTL_REGS_0_PARAMS2_clke_MASK);
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_CTL_REGS_0_PARAMS2, regVal);
-
+	/* Pads and byte lanes back on, refresh back on, self-refresh off */
+	if (!flea_pm_restore(hw, FLEA_PR_PHY_PAD, ~0U) ||
+	    !flea_pm_restore(hw, FLEA_PR_LANE0_REGULATOR, ~0U) ||
+	    !flea_pm_restore(hw, FLEA_PR_LANE1_REGULATOR, ~0U) ||
+	    !flea_pm_restore(hw, FLEA_PR_LANE0_PAD, ~0U) ||
+	    !flea_pm_restore(hw, FLEA_PR_LANE1_PAD, ~0U) ||
+	    !flea_pm_restore(hw, FLEA_PR_REFRESH, ~0U) ||
+	    !flea_pm_restore(hw, FLEA_PR_PARAMS, ~0U)) {
+		flea_pm_fault(hw, "wake, DRAM pads and refresh");
+		return false;
+	}
 	udelay(5);
-
-	/* Issue refresh cycle */
 	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_CTL_REGS_0_REFRESH_CMD, 0x60);
+	if (!flea_pm_wait_cke(hw, hw->FleaPowerSaved.cke)) {
+		flea_pm_fault(hw, "wake, leaving self-refresh");
+		return false;
+	}
 
-	/* Enable the ARM AVD and BLINK clocks */
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_CLK_PM_CTRL);
-
-	regVal &= ~(BCHP_CLK_PM_CTRL_DIS_ARM_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_AVD_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_BLINK_108_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_AVD_108_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_BLINK_216_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_AVD_216_CLK_MASK);
-
-	hw->pfnWriteDevRegister(hw->adp, BCHP_CLK_PM_CTRL, 0x03000000);
-
-	/* Start arbiter */
-	hw->pfnWriteDevRegister(hw->adp, BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL, BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL_arb_disable_Enable);
-
-#ifdef _POWER_HANDLE_AVD_WATCHDOG_
-	/* Restore Watchdog timers */
-	/* Make sure the timeouts do not happen */
-	/*Outer Loop Watchdog timer */
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DECODE_CPUREGS_0_REG_WATCHDOG_TMR, hw->OLWatchDogTimer);
-
-	/*//Inner Loop Watchdog timer */
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DECODE_CPUREGS2_0_REG_WATCHDOG_TMR, hw->ILWatchDogTimer);
-
-#endif
-
-	/*printk("RT Power Up Flea Complete\n"); */
+	/* ARM, AVD and BLINK clocks, then the arbiter */
+	if (!flea_pm_restore(hw, FLEA_PR_CLOCK, FLEA_PM_CORE_CLOCKS) ||
+	    !flea_pm_restore(hw, FLEA_PR_ARBITER, ~0U)) {
+		flea_pm_fault(hw, "wake, core clocks");
+		return false;
+	}
+	flea_pm_restore_watchdogs(hw);
+	hw->FleaPowerSaved.valid = false;
 
 	currTick = ktime_get_ns();
 
@@ -576,183 +745,100 @@ void crystalhd_flea_runtime_power_up(struct crystalhd_hw *hw)
 		/*		hw->PDRatio, hw->PauseThreshold, hw->DefaultPauseThreshold); */
 	}
 
-	return;
+	return true;
 }
 
+/* Stops the AVD, ARM and DRAM clocks and puts the DRAM into self-refresh. */
 static
-void crystalhd_flea_runtime_power_dn(struct crystalhd_hw *hw)
+enum FLEA_POWER_DOWN_RESULT crystalhd_flea_runtime_power_dn(struct crystalhd_hw *hw)
 {
-	uint32_t regVal;
-	uint32_t pollCnt;
+	uint32_t value = 0;
+	unsigned int i;
+	const char *why;
 
-	/*printk("RT PD \n"); */
-
-	hw->DrvPauseCnt++;
-
-	/* NAREN This function stops the decoder clocks including the AVD, ARM and DRAM */
-	/* It powers down the DRAM device and places the DRAM into self-refresh */
+	if (!flea_pm_capture(hw)) {
+		flea_pm_refused(hw, "unexpected register state");
+		return FLEA_PD_REFUSED;
+	}
 
 #ifdef _POWER_HANDLE_AVD_WATCHDOG_
-	/* Make sure the timeouts do not happen */
-	/* Because the AVD drops to a debug prompt and stops decoding if it hits any watchdogs */
-	/*Outer Loop Watchdog timer */
-	regVal = hw->pfnReadDevRegister(hw->adp,
-		BCHP_DECODE_CPUREGS_0_REG_WATCHDOG_TMR);
-
-	hw->OLWatchDogTimer = regVal;
-	hw->pfnWriteDevRegister(hw->adp,
-		BCHP_DECODE_CPUREGS_0_REG_WATCHDOG_TMR,
-		0xffffffff);
-
-	/*Inner Loop Watchdog timer */
-	regVal = hw->pfnReadDevRegister(hw->adp,
-		BCHP_DECODE_CPUREGS2_0_REG_WATCHDOG_TMR);
-
-	hw->ILWatchDogTimer = regVal;
-	hw->pfnWriteDevRegister(hw->adp,
-		BCHP_DECODE_CPUREGS2_0_REG_WATCHDOG_TMR,
-		0xffffffff);
-#else
-	regVal = 0;
+	/* The AVD drops to a debug prompt and stops decoding if it hits a watchdog */
+	hw->OLWatchDogTimer = hw->pfnReadDevRegister(hw->adp, BCHP_DECODE_CPUREGS_0_REG_WATCHDOG_TMR);
+	hw->ILWatchDogTimer = hw->pfnReadDevRegister(hw->adp, BCHP_DECODE_CPUREGS2_0_REG_WATCHDOG_TMR);
+	hw->pfnWriteDevRegister(hw->adp, BCHP_DECODE_CPUREGS_0_REG_WATCHDOG_TMR, ~0U);
+	hw->pfnWriteDevRegister(hw->adp, BCHP_DECODE_CPUREGS2_0_REG_WATCHDOG_TMR, ~0U);
 #endif
 
-	/* Stop memory arbiter first to freese memory access */
-	hw->pfnWriteDevRegister(hw->adp, BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL, BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL_arb_disable_Disable);
-
-	/* delay at least 15us for memory transactions to complete */
-	/* udelay(15); */
-
-	/* Wait for MEMC to become idle. Continue even if we are no since worst case this would just mean higher power consumption */
-	pollCnt=0;
-	while (pollCnt++ <= 400) /*200 */
-	{
-		regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_CTL_REGS_0_CTL_STATUS);
-
-		if(regVal & BCHP_DDR23_CTL_REGS_0_CTL_STATUS_idle_MASK)
-		{
-			/* udelay(10); */
+	/* Stop the memory arbiter, then wait for the controller to go idle with its read FIFOs empty */
+	if (!flea_pm_update(hw, FLEA_PR_ARBITER, ~0U, ~0U)) {
+		flea_pm_fault(hw, "power-down, stopping the arbiter");
+		return FLEA_PD_FAULT;
+	}
+	for (i = 0; i <= 400; i++) {
+		value = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_CTL_REGS_0_CTL_STATUS);
+		if (value & ~FLEA_PM_MEMC_KNOWN)
 			break;
-		}
+		if ((value & FLEA_PM_MEMC_IDLE) == FLEA_PM_MEMC_IDLE)
+			break;
 		udelay(10);
 	}
+	if ((value & ~FLEA_PM_MEMC_KNOWN) ||
+	    (value & FLEA_PM_MEMC_IDLE) != FLEA_PM_MEMC_IDLE ||
+	    !(value & BCHP_DDR23_CTL_REGS_0_CTL_STATUS_clke_MASK)) {
+		why = "memory controller not idle";
+		goto refuse;
+	}
+	hw->FleaPowerSaved.cke = value & BCHP_DDR23_CTL_REGS_0_CTL_STATUS_clke_MASK;
 
-	/*If we failed Start the arbiter and return*/
-	if(!(regVal & BCHP_DDR23_CTL_REGS_0_CTL_STATUS_idle_MASK))
-	{
-		printk("RT PD : failed Start the arbiter and return.\n");
-		hw->pfnWriteDevRegister(hw->adp,
-			BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL,
-			BCHP_PRI_ARB_CONTROL_REGS_MASTER_CTL_arb_disable_Enable);
-		return;
+	/* Self-refresh on, one last refresh, controller refresh off, and wait for CKE to drop */
+	why = "DRAM did not enter self-refresh";
+	if (!flea_pm_update(hw, FLEA_PR_PARAMS, ~0U, ~0U))
+		goto recover;
+	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_CTL_REGS_0_REFRESH_CMD, 0x60);
+	if (!flea_pm_update(hw, FLEA_PR_REFRESH, ~0U, 0) || !flea_pm_wait_cke(hw, 0))
+		goto recover;
+
+	/* The DRAM now refreshes itself, so the clocks, PHY and pads can go */
+	if (!flea_pm_update(hw, FLEA_PR_CLOCK, FLEA_PM_CORE_CLOCKS, ~0U) ||
+	    !flea_pm_update(hw, FLEA_PR_LANE0_PAD, ~0U, ~0U) ||
+	    !flea_pm_update(hw, FLEA_PR_LANE1_PAD, ~0U, ~0U) ||
+	    !flea_pm_update(hw, FLEA_PR_LANE0_REGULATOR, ~0U, ~0U) ||
+	    !flea_pm_update(hw, FLEA_PR_LANE1_REGULATOR, ~0U, ~0U) ||
+	    !flea_pm_update(hw, FLEA_PR_PHY_PAD, ~0U, ~0U) ||
+	    !flea_pm_update(hw, FLEA_PR_PHY_CLOCK, ~0U, ~0U) ||
+	    !flea_pm_update(hw, FLEA_PR_PLL, ~0U, ~0U) ||
+	    !flea_pm_update(hw, FLEA_PR_PHY_REGULATOR, ~0U, ~0U) ||
+	    !flea_pm_update(hw, FLEA_PR_CLOCK, FLEA_PM_DDR_CLOCKS, ~0U)) {
+		flea_pm_fault(hw, "power-down, gating clocks");
+		return FLEA_PD_FAULT;
 	}
 
-	/* Disable the AVD, ARM and BLINK clocks*/
-	/*regVal = hw->pfnReadDevRegister(hw->adp, BCHP_CLK_PM_CTRL);
-
-	regVal |=	BCHP_CLK_PM_CTRL_DIS_ARM_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_AVD_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_BLINK_108_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_AVD_108_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_BLINK_216_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_AVD_216_CLK_MASK;
-
-	hw->pfnWriteDevRegister(hw->adp, BCHP_CLK_PM_CTRL, regValE);*/
-
-	/* turn on self-refresh */
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_CTL_REGS_0_PARAMS2);
-	regVal |= BCHP_DDR23_CTL_REGS_0_PARAMS2_clke_MASK;
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_CTL_REGS_0_PARAMS2, regVal);
-
-	/* Issue refresh cycle */
-	hw->pfnWriteDevRegister(hw->adp,	BCHP_DDR23_CTL_REGS_0_REFRESH_CMD, 0x60);
-
-	/* Stop Refresh Cycles from controller */
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_PRI_ARB_CONTROL_REGS_REFRESH_CTL_0);
-	regVal &= ~(BCHP_PRI_ARB_CONTROL_REGS_REFRESH_CTL_0_enable_MASK);
-	hw->pfnWriteDevRegister(hw->adp, BCHP_PRI_ARB_CONTROL_REGS_REFRESH_CTL_0, regVal);
-
-	/* Check if we are in self-refresh. Continue even if we are no since worst case this would just mean higher power consumption */
-	pollCnt=0;
-	while(pollCnt++ < 100)
-	{
-		regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_CTL_REGS_0_CTL_STATUS);
-
-		if(!(regVal & BCHP_DDR23_CTL_REGS_0_CTL_STATUS_clke_MASK))
-			break;
-	}
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_CLK_PM_CTRL);
-
-	regVal |=	BCHP_CLK_PM_CTRL_DIS_ARM_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_AVD_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_BLINK_108_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_AVD_108_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_BLINK_216_CLK_MASK |
-				BCHP_CLK_PM_CTRL_DIS_AVD_216_CLK_MASK;
-
-	hw->pfnWriteDevRegister(hw->adp, BCHP_CLK_PM_CTRL, regVal);
-
-	/* Power down PHY and stop clocks on DRAM */
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL);
-
-	regVal |=	BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_idle_MASK |
-				BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_dm_iddq_MASK |
-				BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_dq_iddq_MASK |
-				BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_read_enb_iddq_MASK |
-				BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_dqs_iddq_MASK |
-				BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL_clk_iddq_MASK;
-
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_0_IDLE_PAD_CONTROL, regVal);
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL);
-
-	regVal |=	BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_idle_MASK |
-				BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_dm_iddq_MASK |
-				BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_dq_iddq_MASK |
-				BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_read_enb_iddq_MASK |
-				BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_dqs_iddq_MASK |
-				BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL_clk_iddq_MASK;
-
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_1_IDLE_PAD_CONTROL, regVal);
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_0_CLOCK_REG_CONTROL);
-	regVal |= BCHP_DDR23_PHY_BYTE_LANE_0_CLOCK_REG_CONTROL_pwrdn_MASK;
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_0_CLOCK_REG_CONTROL, regVal);
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_1_CLOCK_REG_CONTROL);
-	regVal |= BCHP_DDR23_PHY_BYTE_LANE_1_CLOCK_REG_CONTROL_pwrdn_MASK;
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_BYTE_LANE_1_CLOCK_REG_CONTROL, regVal);
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL);
-	regVal |=	BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_idle_MASK |
-				BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_ctl_iddq_MASK |
-				BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_rxenb_MASK |
-				BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL_cke_reb_MASK;
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_IDLE_PAD_CONTROL, regVal);
-
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_CLK_PM_CTRL, BCHP_DDR23_PHY_CONTROL_REGS_CLK_PM_CTRL_DIS_DDR_CLK_MASK);
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG);
-	regVal |= BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG_PWRDN_MASK;
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_PLL_CONFIG, regVal);
-
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_CLOCK_REG_CONTROL);
-	regVal |= BCHP_DDR23_PHY_CONTROL_REGS_CLOCK_REG_CONTROL_pwrdn_MASK;
-	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_PHY_CONTROL_REGS_CLOCK_REG_CONTROL, regVal);
-
-	/* Finally clock off the DRAM controller */
-	regVal = hw->pfnReadDevRegister(hw->adp, BCHP_CLK_PM_CTRL);
-	regVal |=	BCHP_CLK_PM_CTRL_DIS_DDR_108_CLK_MASK |	BCHP_CLK_PM_CTRL_DIS_DDR_216_CLK_MASK;
-	hw->pfnWriteDevRegister(hw->adp, BCHP_CLK_PM_CTRL, regVal);
-
-	/* udelay(20); */
-
-	/*printk("RT Power Down Flea Complete\n"); */
-
+	hw->DrvPauseCnt++;
 	/* Measure how much time we spend in idle */
 	hw->TickStartInPD = ktime_get_ns();
+	return FLEA_PD_ENTERED;
 
-	return;
+recover:
+	/* Refresh back on and self-refresh off; only then may the arbiter run again */
+	if (!flea_pm_restore(hw, FLEA_PR_REFRESH, ~0U) || !flea_pm_restore(hw, FLEA_PR_PARAMS, ~0U)) {
+		flea_pm_fault(hw, "power-down, undoing self-refresh");
+		return FLEA_PD_FAULT;
+	}
+	udelay(5);
+	hw->pfnWriteDevRegister(hw->adp, BCHP_DDR23_CTL_REGS_0_REFRESH_CMD, 0x60);
+	if (!flea_pm_wait_cke(hw, hw->FleaPowerSaved.cke)) {
+		flea_pm_fault(hw, "power-down, leaving self-refresh");
+		return FLEA_PD_FAULT;
+	}
+refuse:
+	if (!flea_pm_restore(hw, FLEA_PR_ARBITER, ~0U)) {
+		flea_pm_fault(hw, "power-down, restarting the arbiter");
+		return FLEA_PD_FAULT;
+	}
+	flea_pm_restore_watchdogs(hw);
+	hw->FleaPowerSaved.valid = false;
+	flea_pm_refused(hw, why);
+	return FLEA_PD_REFUSED;
 }
 
 static bool crystalhd_flea_detect_fw_alive(struct crystalhd_hw *hw)
@@ -872,6 +958,8 @@ void crystalhd_flea_init_power_state(struct crystalhd_hw *hw)
 {
 	hw->FleaEnablePWM = flea_pwm;
 	hw->FleaPowerState = FLEA_PS_NONE;
+	hw->FleaPowerSaved.valid = false;
+	hw->FleaPowerRefusals = 0;
 }
 
 static
@@ -910,7 +998,8 @@ bool crystalhd_flea_set_power_state(struct crystalhd_hw *hw,
 				/*printk(" Success\n"); */
 
 			}else if(hw->FleaPowerState == FLEA_PS_LP_COMPLETE){
-				crystalhd_flea_runtime_power_up(hw);
+				if (!crystalhd_flea_runtime_power_up(hw))
+					break;	/* FLEA_PS_FAULT */
 				StChangeSuccess = true;
 				hw->FleaPowerState = FLEA_PS_ACTIVE;
 				/* Write the correct FLL to FW */
@@ -969,9 +1058,18 @@ bool crystalhd_flea_set_power_state(struct crystalhd_hw *hw,
 									hw->FleaFLLUpdateAddr,
 									1,
 									&tempFLL);
-				crystalhd_flea_runtime_power_dn(hw);
-				StChangeSuccess = true;
-				hw->FleaPowerState = FLEA_PS_LP_COMPLETE;
+				hw->FleaPowerState = FLEA_PS_LP_PENDING;
+				switch (crystalhd_flea_runtime_power_dn(hw)) {
+				case FLEA_PD_ENTERED:
+					StChangeSuccess = true;
+					hw->FleaPowerState = FLEA_PS_LP_COMPLETE;
+					break;
+				case FLEA_PD_REFUSED:
+					/* Still awake, with FLL 0; a later completion or FLL change moves on */
+					break;
+				case FLEA_PD_FAULT:
+					break;	/* FLEA_PS_FAULT */
+				}
 
 			}
 			break;
@@ -1015,6 +1113,10 @@ void crystalhd_flea_set_next_power_state(struct crystalhd_hw *hw,
 		hw->FleaPowerState = FLEA_PS_ACTIVE;
 		return;
 	}
+
+	/* The DRAM may have lost the firmware; only a restart (core reset and reload) recovers */
+	if(hw->FleaPowerState == FLEA_PS_FAULT)
+		return;
 
 	switch(hw->FleaPowerState)
 	{
@@ -1866,11 +1968,17 @@ BC_STATUS crystalhd_flea_do_fw_cmd(struct crystalhd_hw *hw, BC_FW_CMD *fw_cmd)
 
 	hw->fwcmd_evt_sts = 0;
 	hw->pfw_cmd_event = &fw_cmd_event;
+	/* Held until the reply has been read, so the decoder cannot power down in between.
+	 * (The ISR used to drop it on the completion interrupt, before the reply was read.) */
 	hw->FwCmdCnt++;
 
 	if(hw->FleaPowerState != FLEA_PS_ACTIVE)
 	{
 		crystalhd_flea_set_next_power_state(hw,	FLEA_EVT_FW_CMD_POST);
+	}
+	if (hw->FleaPowerState == FLEA_PS_FAULT) {
+		sts = BC_STS_IO_ERROR;
+		goto done;
 	}
 
 	spin_lock_irqsave(&hw->lock, flags);
@@ -1907,7 +2015,7 @@ BC_STATUS crystalhd_flea_do_fw_cmd(struct crystalhd_hw *hw, BC_FW_CMD *fw_cmd)
 
 	if (sts != BC_STS_SUCCESS) {
 		dev_err(dev, "FwCmd Failed.\n");
-		return sts;
+		goto done;
 	}
 
 	spin_lock_irqsave(&hw->lock, flags);
@@ -1916,18 +2024,30 @@ BC_STATUS crystalhd_flea_do_fw_cmd(struct crystalhd_hw *hw, BC_FW_CMD *fw_cmd)
 	cmd_res_addr = hw->pfnReadDevRegister(hw->adp, hw->fwcmdRespMbox);
 
 	/*Read the Response*/
-	hw->pfnDevDRAMRead(hw, cmd_res_addr, FW_CMD_BUFF_SZ, res_buff);
+	sts = hw->pfnDevDRAMRead(hw, cmd_res_addr, FW_CMD_BUFF_SZ, res_buff);
 
 	spin_unlock_irqrestore(&hw->lock, flags);
 
+	if (sts != BC_STS_SUCCESS) {
+		dev_err(dev, "FwCmd reply could not be read (%d)\n", sts);
+		goto done;
+	}
+
 	if (res_buff[2] != 0) {
 		dev_err(dev, "res_buff[2] != C011_RET_SUCCESS\n");
-		return BC_STS_FW_CMD_ERR;
+		sts = BC_STS_FW_CMD_ERR;
+		goto done;
 	}
 
 	sts = crystalhd_flea_fw_cmd_post_proc(hw, fw_cmd);
 	if (sts != BC_STS_SUCCESS)
 		dev_err(dev, "crystalhd_fw_cmd_post_proc Failed.\n");
+
+done:
+	/* The reply is read (or abandoned): the decoder may power down again */
+	hw->FwCmdCnt--;
+	if (hw->FleaPowerState == FLEA_PS_LP_PENDING)
+		crystalhd_flea_set_next_power_state(hw, FLEA_EVT_CMD_COMP);
 
 	return sts;
 
@@ -2665,6 +2785,14 @@ bool crystalhd_flea_hw_interrupt_handle(struct crystalhd_adp *adp, struct crysta
 	hw->stats.num_interrupts++;
 	rc = true;
 
+	/* After a power fault the DRAM and clocks are in an unknown state: acknowledge and stop there */
+	if(hw->FleaPowerState == FLEA_PS_FAULT)
+	{
+		hw->pfnWriteDevRegister(hw->adp, BCHP_INTR_INTR_CLR_REG, IntrStsValue.WholeReg);
+		hw->pfnWriteDevRegister(hw->adp, BCHP_INTR_EOI_CTRL, 1);
+		return rc;
+	}
+
 	/* NAREN When In Power Down state, only interrupts possible are TXFIFO and PiQ       */
 	/* Save the state of these interrupts to process them when we resume from power down */
 	if(hw->FleaPowerState == FLEA_PS_LP_COMPLETE)
@@ -2704,7 +2832,7 @@ bool crystalhd_flea_hw_interrupt_handle(struct crystalhd_adp *adp, struct crysta
 		}
 		bIntFound = true;
 		bSomeCmdDone = true;
-		hw->FwCmdCnt--;
+		/* FwCmdCnt is dropped by crystalhd_flea_do_fw_cmd once it has read the reply */
 	}
 
 	/* Rx interrupts */

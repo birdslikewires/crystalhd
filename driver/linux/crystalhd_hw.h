@@ -410,6 +410,8 @@ struct crystalhd_hw {
 	uint32_t			FleaEnablePWM;
 	uint32_t			FleaWaitFirstPlaybackNotify;
 	enum FLEA_POWER_STATES	FleaPowerState;
+	struct crystalhd_flea_power_snapshot FleaPowerSaved;
+	uint32_t			FleaPowerRefusals;	/* runtime power-downs refused since start */
 	uint32_t			EmptyCnt;
 	bool				SingleThreadAppFIFOEmpty;
 	bool				PwrDwnTxIntr; /* Got an TX FIFO status interrupt when in power down state */
