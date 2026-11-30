@@ -1255,6 +1255,33 @@ BC_STATUS DtsAllocMemPools_dbg(DTS_LIB_CONTEXT *Ctx)
 	return BC_STS_SUCCESS;
 }
 //------------------------------------------------------------------------
+// Name: DtsFreeIoctlPool
+// Description: Free every IOCTL_DATA left on the pool's free list and
+//              return how many there were. Walks the list directly, as
+//              draining it through DtsAllocIoctlData logs a spurious
+//              allocation error once the list is empty.
+//------------------------------------------------------------------------
+static uint32_t DtsFreeIoctlPool(DTS_LIB_CONTEXT *Ctx)
+{
+	BC_IOCTL_DATA *pIoData, *next;
+	uint32_t cnt = 0;
+
+	DtsLock(Ctx);
+	pIoData = Ctx->pIoDataFreeHd;
+	Ctx->pIoDataFreeHd = NULL;
+	DtsUnLock(Ctx);
+
+	while (pIoData) {
+		next = pIoData->next;
+		free(pIoData);
+		pIoData = next;
+		cnt++;
+	}
+
+	return cnt;
+}
+
+//------------------------------------------------------------------------
 // Name: DtsReleaseMemPools
 // Description: Release application specific allocations.
 //------------------------------------------------------------------------
@@ -1287,10 +1314,7 @@ void DtsReleaseMemPools(DTS_LIB_CONTEXT *Ctx)
 	}
 
 	/* Release IOCTL_DATA pool */
-    while((pIoData=DtsAllocIoctlData(Ctx))!=NULL){
-		free(pIoData);
-		cnt++;
-	}
+	cnt = DtsFreeIoctlPool(Ctx);
 
 	if(cnt != BC_IOCTL_DATA_POOL_SIZE){
 		DebugLog_Trace(LDIL_DBG,"DtsReleaseMemPools: pIoData MemPool Leak: %d..\n",cnt);
@@ -1310,18 +1334,13 @@ void DtsReleaseMemPools(DTS_LIB_CONTEXT *Ctx)
 void DtsReleaseMemPools_dbg(DTS_LIB_CONTEXT *Ctx)
 {
 	uint32_t	cnt=0;
-	BC_IOCTL_DATA *pIoData = NULL;
-
 
 	if(!Ctx || !Ctx->Mpools){
 		return;
 	}
 
 	/* Release IOCTL_DATA pool */
-    while((pIoData=DtsAllocIoctlData(Ctx))!=NULL){
-		free(pIoData);
-		cnt++;
-	}
+	cnt = DtsFreeIoctlPool(Ctx);
 
 	if(cnt != BC_IOCTL_DATA_POOL_SIZE){
 		DebugLog_Trace(LDIL_DBG,"DtsReleaseMemPools: pIoData MemPool Leak: %d..\n",cnt);
